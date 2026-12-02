@@ -257,7 +257,39 @@ def strip_quoted_text(text: str) -> str:
     return result if result else normalized.strip()
 
 
+_REPORT_MIME_TYPES = frozenset({"message/delivery-status", "text/rfc822-headers", "message/rfc822"})
+
+
+def _get_synthetic_part_filename(part: Message, root_msg: Message) -> str | None:
+    """Derive diagnostic filename for report parts lacking explicit filename."""
+    ctype = part.get_content_type().lower()
+    if ctype not in _REPORT_MIME_TYPES or part == root_msg:
+        return None
+    if ctype == "message/delivery-status":
+        return "delivery-status.txt"
+    if ctype == "text/rfc822-headers":
+        return "original-headers.txt"
+    if ctype == "message/rfc822":
+        return "original-message.eml"
+    return None
+
+
+def _extract_report_part_payload(part: Message) -> bytes:
+    """Extract raw payload bytes from report parts cleanly."""
+    raw_b = part.as_bytes()
+    sep = b"\r\n\r\n" if b"\r\n\r\n" in raw_b else (b"\n\n" if b"\n\n" in raw_b else None)
+    content_b = raw_b.split(sep, 1)[1] if sep else raw_b
+    stripped = bytes(content_b).strip()
+    return bytes(stripped + b"\n" if stripped else b"")
+
+
 def _decode_part_payload(part: Message) -> str:
+    ctype = part.get_content_type().lower()
+    if ctype in _REPORT_MIME_TYPES:
+        content_b = _extract_report_part_payload(part)
+        charset = part.get_content_charset() or "utf-8"
+        return content_b.decode(charset, errors="replace")
+
     payload = part.get_payload(decode=True)
     if payload is None:
         raw = part.get_payload()
@@ -273,14 +305,34 @@ def _decode_part_payload(part: Message) -> str:
 def _extract_body_from_msg(msg: Message, *, strip_quoted: bool = False) -> str:
     plain_parts: list[str] = []
     html_parts: list[str] = []
+    report_parts: list[str] = []
+
     if msg.is_multipart():
         for part in msg.walk():
+            if part == msg:
+                continue
+            ctype = part.get_content_type().lower()
+            if ctype in _REPORT_MIME_TYPES:
+                text = _decode_part_payload(part).strip()
+                if text:
+                    header = (
+                        "Delivery Status"
+                        if ctype == "message/delivery-status"
+                        else (
+                            "Original Headers"
+                            if ctype == "text/rfc822-headers"
+                            else "Original Message"
+                        )
+                    )
+                    report_parts.append(f"[{header}]\n{text}")
+                continue
+
             if (
                 part.is_multipart()
                 or (part.get_content_disposition() or "").lower() == "attachment"
             ):
                 continue
-            ctype = part.get_content_type()
+
             if ctype == "text/plain":
                 plain_parts.append(_decode_part_payload(part))
             elif ctype == "text/html":
@@ -299,6 +351,14 @@ def _extract_body_from_msg(msg: Message, *, strip_quoted: bool = False) -> str:
 
     if strip_quoted and body != "No readable text content found.":
         body = strip_quoted_text(body)
+
+    if report_parts:
+        report_text = "\n\n".join(report_parts)
+        if body == "No readable text content found.":
+            body = report_text
+        else:
+            body = f"{body}\n\n{report_text}"
+
     return body
 
 
@@ -374,11 +434,19 @@ def extract_email_addresses(*header_values: str | None) -> set[str]:
 def list_attachments_from_message(raw_content: str) -> list[dict[str, str]]:
     """Return attachment metadata from raw RFC822 message."""
     msg = message_from_string(raw_content)
-    return [
-        {"filename": decode_mime_header(fn), "mime_type": part.get_content_type()}
-        for part in msg.walk()
-        if (fn := part.get_filename())
-    ]
+    attachments: list[dict[str, str]] = []
+    seen_filenames: set[str] = set()
+
+    for part in msg.walk():
+        raw_fn = part.get_filename() or _get_synthetic_part_filename(part, msg)
+        if not raw_fn:
+            continue
+        decoded_fn = decode_mime_header(raw_fn)
+        if decoded_fn in seen_filenames:
+            continue
+        seen_filenames.add(decoded_fn)
+        attachments.append({"filename": decoded_fn, "mime_type": part.get_content_type()})
+    return attachments
 
 
 def save_attachment_from_message(raw_content: str, attachment_name: str) -> str | None:
@@ -388,24 +456,38 @@ def save_attachment_from_message(raw_content: str, attachment_name: str) -> str 
         return None
     msg = message_from_string(raw_content)
     for part in msg.walk():
-        if not (raw_fn := part.get_filename()):
+        raw_fn = part.get_filename() or _get_synthetic_part_filename(part, msg)
+        if not raw_fn:
             continue
         decoded_fn = decode_mime_header(raw_fn)
         if decoded_fn not in (attachment_name, safe_name):
             continue
-        payload = part.get_payload(decode=True)
-        if payload is None:
-            raw_payload = part.get_payload()
-            payload = (
-                raw_payload.encode(part.get_content_charset() or "utf-8", errors="replace")
-                if isinstance(raw_payload, str)
-                else b""
-            )
+
+        ctype = part.get_content_type().lower()
+        payload_bytes: bytes
+        if ctype in _REPORT_MIME_TYPES:
+            payload_bytes = _extract_report_part_payload(part)
+        else:
+            decoded = part.get_payload(decode=True)
+            if isinstance(decoded, (bytes, bytearray)):
+                payload_bytes = bytes(decoded)
+            elif isinstance(decoded, str):
+                payload_bytes = decoded.encode(
+                    part.get_content_charset() or "utf-8", errors="replace"
+                )
+            else:
+                raw_payload = part.get_payload()
+                payload_bytes = (
+                    raw_payload.encode(part.get_content_charset() or "utf-8", errors="replace")
+                    if isinstance(raw_payload, str)
+                    else b""
+                )
+
         temp_dir = tempfile.mkdtemp(prefix="eds_mcp_attachment_")
         dest_path = os.path.join(temp_dir, safe_name)
         try:
             with open(dest_path, "wb") as handle:
-                handle.write(bytes(payload))
+                handle.write(payload_bytes)
             return dest_path
         except OSError:
             shutil.rmtree(temp_dir, ignore_errors=True)

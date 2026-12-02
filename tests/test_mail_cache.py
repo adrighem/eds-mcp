@@ -306,3 +306,64 @@ def test_save_attachment_cleans_temp_dir_on_write_error(
         save_attachment_from_message(raw, "x.txt")
     assert len(created_dirs) == 1
     assert not created_dirs[0].exists()
+
+
+def test_multipart_report_bounce_diagnostics_and_attachments() -> None:
+    """Diagnostic bounce reports expose status, headers, and synthetic attachments."""
+    raw = (
+        "From: Mail Delivery System <mailer-daemon@example.com>\r\n"
+        "To: sender@example.com\r\n"
+        "Subject: Mail Delivery Failed\r\n"
+        "Date: Tue, 1 Dec 2026 10:00:00 +0000\r\n"
+        'Content-Type: multipart/report; report-type=delivery-status; boundary="REP"\r\n\r\n'
+        "--REP\r\n"
+        'Content-Type: text/plain; charset="utf-8"\r\n\r\n'
+        "Your message could not be delivered.\r\n"
+        "--REP\r\n"
+        "Content-Type: message/delivery-status\r\n\r\n"
+        "Reporting-MTA: dns; mail.example.com\r\n\r\n"
+        "Action: failed\r\n"
+        "Status: 5.0.0\r\n"
+        "Diagnostic-Code: smtp; 550 User unknown\r\n"
+        "--REP\r\n"
+        'Content-Type: text/rfc822-headers; charset="utf-8"\r\n\r\n'
+        "From: sender@example.com\r\n"
+        "To: recipient@example.com\r\n"
+        "Subject: Important Meeting\r\n"
+        "--REP--"
+    )
+    env = parse_message_envelope(raw)
+    assert "Your message could not be delivered." in env["body"]
+    assert "[Delivery Status]" in env["body"]
+    assert "Action: failed" in env["body"]
+    assert "Diagnostic-Code: smtp; 550 User unknown" in env["body"]
+    assert "[Original Headers]" in env["body"]
+    assert "Subject: Important Meeting" in env["body"]
+
+    attachments = list_attachments_from_message(raw)
+    filenames = {att["filename"]: att["mime_type"] for att in attachments}
+    assert filenames == {
+        "delivery-status.txt": "message/delivery-status",
+        "original-headers.txt": "text/rfc822-headers",
+    }
+
+    ds_path = save_attachment_from_message(raw, "delivery-status.txt")
+    assert ds_path is not None
+    try:
+        with open(ds_path, "rb") as handle:
+            saved_bytes = handle.read()
+            assert b"Reporting-MTA: dns; mail.example.com" in saved_bytes
+            assert b"Diagnostic-Code: smtp; 550 User unknown" in saved_bytes
+            assert b"Content-Type" not in saved_bytes
+    finally:
+        shutil.rmtree(os.path.dirname(ds_path), ignore_errors=True)
+
+    hdr_path = save_attachment_from_message(raw, "original-headers.txt")
+    assert hdr_path is not None
+    try:
+        with open(hdr_path, "rb") as handle:
+            saved_bytes = handle.read()
+            assert b"Subject: Important Meeting" in saved_bytes
+            assert b"Content-Type" not in saved_bytes
+    finally:
+        shutil.rmtree(os.path.dirname(hdr_path), ignore_errors=True)

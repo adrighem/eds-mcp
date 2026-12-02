@@ -26,12 +26,15 @@ IMAP UIDs and SHA-256 hashed `CamelDataCache` filenames).
   default, paginate items, and build a focused view for today.
 - **Contacts:** Search people by name or email across enabled Evolution address
   books with bounded pagination.
-- **Mail:** Browse accounts and case-insensitive canonical folders, reconstruct
+- Mail: Browse accounts and case-insensitive canonical folders (supporting both
+  modern `messages_<folder_id>` tables and legacy folder tables), reconstruct
   chronological cross-folder threads with automatic reply-quote stripping
   (`get_email_thread`), search with Unicode case-folding plus sender/recipient,
   date, unread, and bounded body filters (`search_emails`), read bodies and
-  attachments, save drafts (`create_draft`), open interactive Evolution composer
-  windows (`open_composer`), and send or manage mail.
+  attachments (including `multipart/report` DMARC and bounce diagnostics with
+  `message/delivery-status` and `text/rfc822-headers` parts), save drafts
+  (`create_draft`), open interactive Evolution composer windows
+  (`open_composer`), and send or manage mail.
 - **Daily overview:** Combine today's events, tasks, and recent inbox messages
   into one summary.
 - **Documents:** Extract text from downloaded PDF, DOCX, XLSX, TXT, Markdown,

@@ -7,12 +7,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from eds_mcp import BridgeUnavailableError
+from eds_mcp import BridgeUnavailableError, DatabaseError
 from eds_mcp.mail import (
     BRIDGE_CALL_TIMEOUT_MS,
     BRIDGE_READ_FALLBACK_ENV,
     call_bridge_method,
     get_email_body_logic,
+    get_emails_logic,
     list_attachments_logic,
     save_attachment_logic,
     search_emails_logic,
@@ -373,3 +374,102 @@ def test_call_bridge_method_uses_timeout(mocker: Any) -> None:
 
     args = proxy.call_sync.call_args[0]
     assert args[3] == BRIDGE_CALL_TIMEOUT_MS
+
+
+@pytest.fixture
+def modern_mail_db(tmp_path: Any) -> str:
+    """folders.db using modern Evolution schema with messages_<folder_id> tables."""
+    db_file = tmp_path / "modern_folders.db"
+    conn = sqlite3.connect(str(db_file))
+    cur = conn.cursor()
+    cur.execute(
+        """CREATE TABLE folders (
+            folder_name TEXT,
+            version REAL,
+            flags INTEGER,
+            nextuid INTEGER,
+            time INTEGER,
+            saved_count INTEGER,
+            unread_count INTEGER,
+            deleted_count INTEGER,
+            junk_count INTEGER,
+            visible_count INTEGER,
+            jnd_count INTEGER,
+            bdata TEXT,
+            folder_id INTEGER PRIMARY KEY
+        )"""
+    )
+    cur.execute("INSERT INTO folders VALUES ('INBOX', 14.0, 0, 0, 0, 2, 1, 0, 0, 2, 0, '', 3)")
+    cur.execute("INSERT INTO folders VALUES ('Archief', 14.0, 0, 0, 0, 1, 0, 0, 0, 1, 0, '', 1)")
+    cur.execute(
+        """CREATE TABLE messages_3 (
+            uid TEXT PRIMARY KEY,
+            flags INTEGER,
+            msg_type INTEGER,
+            dirty INTEGER,
+            size INTEGER,
+            dsent INTEGER,
+            dreceived INTEGER,
+            subject TEXT,
+            mail_from TEXT,
+            mail_to TEXT,
+            mail_cc TEXT,
+            mlist TEXT,
+            part TEXT,
+            labels TEXT,
+            usertags TEXT,
+            cinfo TEXT,
+            bdata TEXT,
+            userheaders TEXT,
+            preview TEXT,
+            deleted INTEGER
+        )"""
+    )
+    cur.execute(
+        """INSERT INTO messages_3 VALUES (
+            '101', 0, 0, 0, 1200, 1700000000, 1700000000,
+            'Modern Schema Test', 'sender@example.com', 'me@example.com',
+            NULL, NULL, '', '', '', NULL, '', '', 'Preview text modern', 0
+        )"""
+    )
+    conn.commit()
+    conn.close()
+    return str(db_file)
+
+
+@pytest.mark.asyncio
+async def test_get_and_search_emails_modern_messages_folder_id_schema(
+    mocker: Any, modern_mail_db: str
+) -> None:
+    """Modern schema (messages_<folder_id>) works seamlessly in get_emails and search_emails."""
+    mocker.patch("eds_mcp.mail.get_mail_db_path", return_value=modern_mail_db)
+
+    # get_emails on INBOX -> resolves to messages_3
+    get_res = json.loads(await get_emails_logic("acc1", "INBOX"))
+    assert len(get_res["items"]) == 1
+    assert get_res["items"][0]["uid"] == "101"
+    assert get_res["items"][0]["subject"] == "Modern Schema Test"
+
+    # search_emails on INBOX -> resolves to messages_3
+    search_res = json.loads(await search_emails_logic("acc1", query="Modern", folder_name="INBOX"))
+    assert len(search_res["items"]) == 1
+    assert search_res["items"][0]["uid"] == "101"
+
+    # search_emails across all folders -> finds message in INBOX
+    search_all = json.loads(await search_emails_logic("acc1", query="Modern"))
+    assert len(search_all["items"]) == 1
+    assert search_all["items"][0]["uid"] == "101"
+
+
+@pytest.mark.asyncio
+async def test_search_emails_fails_loudly_on_database_error(mocker: Any, fake_mail_db: str) -> None:
+    """search_emails raises DatabaseError on genuine SQLite corruption/errors."""
+    mocker.patch("eds_mcp.mail.get_mail_db_path", return_value=fake_mail_db)
+    mocker.patch(
+        "eds_mcp.mail_db.execute_folder_search",
+        side_effect=DatabaseError("SQLite disk I/O error"),
+    )
+    res = json.loads(await search_emails_logic("acc1", query="anything"))
+    assert "error" in res
+    assert res["error"]["code"] == "DATABASE_ERROR"
+    assert "SQLite disk I/O error" in res["error"]["message"]

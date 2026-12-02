@@ -35,6 +35,7 @@ from .mail_db import (
     open_readonly_db,
     quote_sql_ident,
     resolve_folder_name,
+    resolve_message_table,
 )
 
 logger = logging.getLogger(__name__)
@@ -195,10 +196,11 @@ def _load_seed_and_candidates(
     target_mid = (message_id or "").strip()
 
     if message_uid:
-        if seed_folder in existing_tables:
-            cols = get_table_columns(conn, seed_folder)
+        seed_table = resolve_message_table(conn, seed_folder, existing_tables=existing_tables)
+        if seed_table:
+            cols = get_table_columns(conn, seed_table)
             cur.execute(
-                f"SELECT {_select_clause(cols)} FROM {quote_sql_ident(seed_folder)} WHERE uid = ?",
+                f"SELECT {_select_clause(cols)} FROM {quote_sql_ident(seed_table)} WHERE uid = ?",
                 (message_uid,),
             )
             if row := cur.fetchone():
@@ -216,12 +218,13 @@ def _load_seed_and_candidates(
                 _enrich_from_raw(seed, raw, src, max_chars_per_message)
     elif target_mid:
         for folder in all_folders:
-            if folder not in existing_tables or is_trash_or_junk_folder(folder):
+            table_name = resolve_message_table(conn, folder, existing_tables=existing_tables)
+            if not table_name or is_trash_or_junk_folder(folder):
                 continue
-            cols = get_table_columns(conn, folder)
+            cols = get_table_columns(conn, table_name)
             where_del = "WHERE COALESCE(deleted, 0) = 0" if "deleted" in cols else ""
             cur.execute(
-                f"SELECT {_select_clause(cols)} FROM {quote_sql_ident(folder)} {where_del} "
+                f"SELECT {_select_clause(cols)} FROM {quote_sql_ident(table_name)} {where_del} "
                 f"ORDER BY dreceived DESC LIMIT 500"
             )
             for row in cur.fetchall():
@@ -255,11 +258,10 @@ def _load_seed_and_candidates(
     seen_keys = {(seed.folder, seed.uid)}
 
     for folder in all_folders:
-        if folder not in existing_tables or (
-            folder != seed.folder and is_trash_or_junk_folder(folder)
-        ):
+        table_name = resolve_message_table(conn, folder, existing_tables=existing_tables)
+        if not table_name or (folder != seed.folder and is_trash_or_junk_folder(folder)):
             continue
-        cols = get_table_columns(conn, folder)
+        cols = get_table_columns(conn, table_name)
         clauses: list[str] = []
         params: list[Any] = []
         if "deleted" in cols:
@@ -275,7 +277,7 @@ def _load_seed_and_candidates(
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         cur.execute(
-            f"SELECT {_select_clause(cols)} FROM {quote_sql_ident(folder)} {where_sql} "
+            f"SELECT {_select_clause(cols)} FROM {quote_sql_ident(table_name)} {where_sql} "
             f"ORDER BY dreceived DESC LIMIT 500",
             tuple(params),
         )

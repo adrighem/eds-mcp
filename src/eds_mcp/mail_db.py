@@ -122,6 +122,50 @@ def list_existing_tables(conn: sqlite3.Connection) -> set[str]:
     return {str(row[0]) for row in cur.fetchall() if row and row[0]}
 
 
+def resolve_message_table(
+    conn: sqlite3.Connection,
+    folder_name: str,
+    *,
+    existing_tables: set[str] | None = None,
+) -> str | None:
+    """Resolve message table name for folder, supporting modern and legacy schemas.
+
+    Modern Evolution schemas store messages in 'messages_<folder_id>' where
+    'folder_id' is mapped from the 'folders' table. Legacy schemas store messages
+    directly in a table named after 'folder_name'.
+    """
+    tables = existing_tables if existing_tables is not None else list_existing_tables(conn)
+    cur = conn.cursor()
+
+    if "folders" in tables:
+        folders_cols = get_table_columns(conn, "folders")
+        if "folder_id" in folders_cols:
+            cur.execute(
+                "SELECT folder_id FROM folders WHERE folder_name = ? LIMIT 1",
+                (folder_name,),
+            )
+            row = cur.fetchone()
+            if not row:
+                cur.execute(
+                    "SELECT folder_id FROM folders WHERE folder_name = ? COLLATE NOCASE LIMIT 1",
+                    (folder_name,),
+                )
+                row = cur.fetchone()
+            if row and row[0] is not None:
+                candidate = f"messages_{row[0]}"
+                if candidate in tables:
+                    return candidate
+
+    if folder_name in tables:
+        return folder_name
+
+    for table in tables:
+        if table.casefold() == folder_name.casefold():
+            return table
+
+    return None
+
+
 def get_table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
     """Return column names defined on a folder table."""
     cur = conn.cursor()
@@ -307,8 +351,12 @@ def fetch_folder_page(
     offset: int,
 ) -> tuple[list[dict[str, Any]], int]:
     """Query paginated email summaries and total visible count for a folder table."""
-    cols = get_table_columns(conn, folder_name)
-    q_table = quote_sql_ident(folder_name)
+    table_name = resolve_message_table(conn, folder_name)
+    if not table_name:
+        raise DatabaseError(f"No message table found for folder '{folder_name}'.")
+
+    cols = get_table_columns(conn, table_name)
+    q_table = quote_sql_ident(table_name)
     where_sql = "WHERE COALESCE(deleted, 0) = 0" if "deleted" in cols else ""
     cur = conn.cursor()
     total = 0
@@ -359,9 +407,10 @@ def execute_folder_search(
     q_cf = q_clean.casefold()
 
     for folder in target_folders:
-        if folder not in existing_tables:
+        table_name = resolve_message_table(conn, folder, existing_tables=existing_tables)
+        if not table_name:
             continue
-        cols = get_table_columns(conn, folder)
+        cols = get_table_columns(conn, table_name)
         clauses: list[str] = []
         params: list[Any] = []
         if "deleted" in cols:
@@ -404,7 +453,7 @@ def execute_folder_search(
             else max(offset + limit, 200)
         )
         cur.execute(
-            f"SELECT {sel} FROM {quote_sql_ident(folder)} {where_sql} "
+            f"SELECT {sel} FROM {quote_sql_ident(table_name)} {where_sql} "
             f"ORDER BY dreceived DESC LIMIT ?",
             (*params, per_folder_cap),
         )
