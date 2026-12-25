@@ -9,9 +9,11 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Iterable, Iterator
 from email import message_from_string
 from email.header import decode_header
 from email.message import Message
+from email.parser import HeaderParser
 from email.utils import getaddresses
 from typing import Any
 
@@ -142,6 +144,65 @@ def read_cached_message(
     try:
         with open(message_path, encoding="utf-8", errors="replace") as handle:
             return handle.read()
+    except OSError as exc:
+        logger.warning("Failed to read cached message at %s: %s", message_path, exc)
+        return None
+
+
+def iter_text_part_lines(lines: Iterable[str]) -> Iterator[str]:
+    """Yield RFC822 lines, omitting payloads of non-text leaf parts (attachments, images).
+
+    Part headers and boundaries are kept, so the result parses to the same MIME structure.
+    """
+    boundaries: set[str] = set()
+    header_lines: list[str] = []
+    in_headers = True
+    skipping = False
+    for line in lines:
+        if boundaries and line.startswith("--"):
+            marker = line.rstrip()[2:]
+            is_open = marker in boundaries
+            if is_open or marker.removesuffix("--") in boundaries:
+                header_lines, in_headers, skipping = [], is_open, False
+                yield line
+                continue
+        if skipping:
+            continue
+        yield line
+        if not in_headers:
+            continue
+        if line.strip():
+            header_lines.append(line)
+            continue
+
+        headers = HeaderParser().parsestr("".join(header_lines))
+        header_lines = []
+        content_type = headers.get_content_type()
+        # An embedded message starts with its own header block.
+        in_headers = content_type == "message/rfc822"
+        if content_type.startswith("multipart/"):
+            if boundary := headers.get_boundary():
+                boundaries.add(boundary)
+        else:
+            skipping = not content_type.startswith(("text/", "message/"))
+
+
+def read_cached_message_text(
+    account_uid: str,
+    message_uid: str,
+    folder_name: str = "Inbox",
+) -> str | None:
+    """Read a cached message without attachment payloads.
+
+    Body search reads hundreds of messages per call. Parsing their attachments leaves the
+    process heap permanently enlarged, so those payloads are never loaded here.
+    """
+    message_path = get_cached_message_path(account_uid, message_uid, folder_name)
+    if not message_path:
+        return None
+    try:
+        with open(message_path, encoding="utf-8", errors="replace") as handle:
+            return "".join(iter_text_part_lines(handle))
     except OSError as exc:
         logger.warning("Failed to read cached message at %s: %s", message_path, exc)
         return None

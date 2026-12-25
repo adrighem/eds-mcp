@@ -15,16 +15,19 @@ from eds_mcp.mail_cache import (
     MAX_ATTACHMENT_COUNT,
     clean_html,
     decode_mime_header,
+    extract_body_text,
     extract_email_addresses,
     extract_reply_headers,
     extract_text_from_message,
     get_cached_message_path,
+    iter_text_part_lines,
     list_attachments_from_message,
     normalize_attachment_paths,
     normalize_recipients,
     normalize_subject,
     parse_message_envelope,
     read_cached_message,
+    read_cached_message_text,
     save_attachment_from_message,
     strip_quoted_text,
 )
@@ -367,3 +370,90 @@ def test_multipart_report_bounce_diagnostics_and_attachments() -> None:
             assert b"Content-Type" not in saved_bytes
     finally:
         shutil.rmtree(os.path.dirname(hdr_path), ignore_errors=True)
+
+
+NESTED_MIME_MESSAGE = """From: alice@example.com
+Subject: Nested
+Content-Type: multipart/mixed;
+ boundary="outer"
+
+--outer
+Content-Type: multipart/alternative; boundary=inner
+
+--inner
+Content-Type: text/plain; charset=utf-8
+
+Plain needle
+--SIG
+signature
+--inner
+Content-Type: text/html
+
+<p>Html needle</p>
+--inner--
+--outer
+Content-Type: application/pdf; name="a.pdf"
+Content-Transfer-Encoding: base64
+
+UERGLXBheWxvYWQ=
+--outer
+Content-Type: message/rfc822
+
+From: bob@example.com
+Content-Type: multipart/mixed; boundary=embedded
+
+--embedded
+
+Forwarded text
+--embedded
+Content-Type: image/png
+
+SU1BR0U=
+--embedded--
+--outer
+Content-Type: text/plain
+
+Trailing text
+--outer--
+""".replace("--SIG\n", "--\x20\n")
+
+
+def test_iter_text_part_lines_drops_only_non_text_payloads() -> None:
+    slim = "".join(iter_text_part_lines(NESTED_MIME_MESSAGE.splitlines(keepends=True)))
+
+    assert "UERGLXBheWxvYWQ=" not in slim
+    assert "SU1BR0U=" not in slim
+    for kept in ("Plain needle", "signature", "Html needle", "Forwarded text", "Trailing text"):
+        assert kept in slim
+    assert list_attachments_from_message(slim) == list_attachments_from_message(NESTED_MIME_MESSAGE)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "From: a@example.com\n\nNo content type",
+        "Content-Type: garbage\n\nInvalid content type",
+        "Content-Type: multipart/mixed\n\n--x\n\nMissing boundary parameter\n--x--\n",
+        "Subject: boundary=x\nContent-Type: text/plain\n\n--x\nBoundary-like body",
+        "Subject: headers only",
+    ],
+)
+def test_iter_text_part_lines_keeps_text_and_malformed_messages(raw: str) -> None:
+    assert "".join(iter_text_part_lines(raw.splitlines(keepends=True))) == raw
+
+
+def test_read_cached_message_text(mock_evo_roots: Path) -> None:
+    cur_dir = mock_evo_roots / "acc" / "folders" / "Inbox" / "cur" / "00"
+    cur_dir.mkdir(parents=True)
+    raw = (
+        "Content-Type: multipart/mixed; boundary=b\n\n--b\n\nBody\n"
+        "--b\nContent-Type: application/zip\n\nWklQ\n--b--\n"
+    )
+    (cur_dir / "42").write_text(raw, encoding="utf-8")
+
+    slim = read_cached_message_text("acc", "42", "Inbox")
+
+    assert slim is not None
+    assert "WklQ" not in slim
+    assert extract_body_text(slim) == extract_body_text(raw) == "Body"
+    assert read_cached_message_text("acc", "missing", "Inbox") is None

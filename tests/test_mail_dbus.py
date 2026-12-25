@@ -349,7 +349,7 @@ async def test_search_emails_optional_filters(mocker: Any, fake_mail_db: str) ->
             return "From: alice@example.com\n\nDeep confidential secret text."
         return None  # cache miss for others
 
-    mocker.patch("eds_mcp.mail.read_cached_message", side_effect=fake_cache_reader)
+    mocker.patch("eds_mcp.mail.read_cached_message_text", side_effect=fake_cache_reader)
     body_res = json.loads(
         await search_emails_logic(
             "acc1",

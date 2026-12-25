@@ -43,6 +43,7 @@ BRIDGE_READ_FALLBACK_ENV = _bridge.BRIDGE_READ_FALLBACK_ENV
 get_mail_db_path = _db.get_mail_db_path
 resolve_folder_name = _db.resolve_folder_name
 read_cached_message = _cache.read_cached_message
+read_cached_message_text = _cache.read_cached_message_text
 normalize_recipients = _cache.normalize_recipients
 
 
@@ -227,7 +228,7 @@ async def search_emails_logic(
                 ]
 
         def _match_body(uid: str, f_name: str, needle_cf: str) -> tuple[bool, bool]:
-            raw = read_cached_message(account_uid, uid, f_name)
+            raw = read_cached_message_text(account_uid, uid, f_name)
             if raw is None:
                 return False, True
             return needle_cf in _cache.extract_body_text(raw, strip_quoted=False).casefold(), False
