@@ -32,6 +32,9 @@ static GDBusConnection *global_conn = NULL;
 #define BRIDGE_BUILD_DATE __DATE__ " " __TIME__
 #endif
 
+#define SEARCH_BODY_TIMEOUT_SECONDS 8 /* below the 10 s client D-Bus timeout */
+#define SEARCH_BODY_MAX_RESULTS 5000
+
 #define MAX_ATTACHMENT_COUNT 10
 #define MAX_ATTACHMENT_TOTAL_BYTES (20 * 1024 * 1024)
 
@@ -71,6 +74,13 @@ static const gchar xml[] =
     "      <arg type='s' name='folder_name' direction='in'/>\n"
     "      <arg type='b' name='success' direction='out'/>\n"
     "      <arg type='s' name='content' direction='out'/>\n"
+    "    </method>\n"
+    "    <method name='SearchBody'>\n"
+    "      <arg type='s' name='account_uid' direction='in'/>\n"
+    "      <arg type='s' name='folder_name' direction='in'/>\n"
+    "      <arg type='s' name='query' direction='in'/>\n"
+    "      <arg type='b' name='success' direction='out'/>\n"
+    "      <arg type='s' name='uids_json' direction='out'/>\n"
     "    </method>\n"
     "    <method name='ListAttachments'>\n"
     "      <arg type='s' name='account_uid' direction='in'/>\n"
@@ -745,6 +755,130 @@ handle_get_message (GVariant *parameters, GDBusMethodInvocation *invocation)
     g_object_unref (message);
     g_object_unref (folder_obj);
     g_object_unref (service);
+}
+
+typedef struct {
+    GDBusMethodInvocation *invocation;
+    CamelService *service; /* keeps the store alive while the search runs */
+    CamelFolder *folder;
+    gchar *query;
+    GSource *timeout_source;
+} SearchBodyContext;
+
+static void
+search_body_context_free (SearchBodyContext *ctx)
+{
+    g_clear_object (&ctx->folder);
+    g_clear_object (&ctx->service);
+    g_free (ctx->query);
+    g_free (ctx);
+}
+
+static gboolean
+search_body_timeout_cb (gpointer user_data)
+{
+    g_cancellable_cancel (G_CANCELLABLE (user_data));
+    return G_SOURCE_REMOVE;
+}
+
+static void
+search_body_thread (GTask *task, gpointer source_object, gpointer task_data, GCancellable *cancellable)
+{
+    (void)source_object;
+    SearchBodyContext *ctx = task_data;
+    GPtrArray *words = g_ptr_array_new ();
+    GPtrArray *uids = NULL;
+    GError *error = NULL;
+
+    /* One entry, so providers treat the query as a phrase where they support it. */
+    g_ptr_array_add (words, ctx->query);
+
+    /* Server-side only: providers without support return G_IO_ERROR_NOT_SUPPORTED. */
+    if (!camel_folder_search_body_sync (ctx->folder, words, &uids, cancellable, &error)) {
+        if (!error)
+            error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "Unknown error");
+        g_task_return_error (task, error);
+    } else {
+        JsonArray *array = json_array_new ();
+        JsonNode *root = json_node_new (JSON_NODE_ARRAY);
+
+        for (guint i = 0; uids && i < uids->len && i < SEARCH_BODY_MAX_RESULTS; i++)
+            json_array_add_string_element (array, g_ptr_array_index (uids, i));
+        json_node_take_array (root, array);
+        g_task_return_pointer (task, json_to_string (root, FALSE), g_free);
+        json_node_free (root);
+        g_clear_error (&error);
+    }
+
+    if (uids)
+        g_ptr_array_unref (uids);
+    g_ptr_array_unref (words);
+}
+
+static void
+search_body_done_cb (GObject *source_object, GAsyncResult *result, gpointer user_data)
+{
+    (void)source_object;
+    (void)user_data;
+    GTask *task = G_TASK (result);
+    SearchBodyContext *ctx = g_task_get_task_data (task);
+    GError *error = NULL;
+    gchar *uids_json = g_task_propagate_pointer (task, &error);
+
+    g_source_destroy (ctx->timeout_source);
+    g_clear_pointer (&ctx->timeout_source, g_source_unref);
+
+    if (uids_json) {
+        g_dbus_method_invocation_return_value (ctx->invocation, g_variant_new ("(bs)", TRUE, uids_json));
+    } else {
+        const gchar *prefix = "Search failed";
+        if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED))
+            prefix = "Not supported";
+        else if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            prefix = "Search timed out";
+        gchar *msg = g_strdup_printf ("%s: %s", prefix, error->message);
+        g_dbus_method_invocation_return_value (ctx->invocation, g_variant_new ("(bs)", FALSE, msg));
+        g_free (msg);
+    }
+    ctx->invocation = NULL; /* consumed by the return call */
+    g_clear_error (&error);
+    g_free (uids_json);
+}
+
+static void
+handle_search_body (GVariant *parameters, GDBusMethodInvocation *invocation)
+{
+    const gchar *account_uid, *folder_name, *query;
+    CamelService *service = NULL;
+    CamelFolder *folder_obj = NULL;
+
+    g_variant_get (parameters, "(&s&s&s)", &account_uid, &folder_name, &query);
+    if (!*query) {
+        g_dbus_method_invocation_return_value (invocation, g_variant_new ("(bs)", FALSE, "Query is empty"));
+        return;
+    }
+    if (!acquire_store_and_folder_or_fail (
+            account_uid, folder_name, "Folder not found", invocation, &service, &folder_obj))
+        return;
+
+    SearchBodyContext *ctx = g_new0 (SearchBodyContext, 1);
+    ctx->invocation = invocation;
+    ctx->service = service;
+    ctx->folder = folder_obj;
+    ctx->query = g_strdup (query);
+
+    GCancellable *cancellable = g_cancellable_new ();
+    ctx->timeout_source = g_timeout_source_new_seconds (SEARCH_BODY_TIMEOUT_SECONDS);
+    g_source_set_callback (
+        ctx->timeout_source, search_body_timeout_cb, g_object_ref (cancellable), g_object_unref);
+    g_source_attach (ctx->timeout_source, g_main_context_get_thread_default ());
+
+    /* The search is a network call: run it off the main thread to keep Evolution responsive. */
+    GTask *task = g_task_new (NULL, cancellable, search_body_done_cb, NULL);
+    g_task_set_task_data (task, ctx, (GDestroyNotify) search_body_context_free);
+    g_task_run_in_thread (task, search_body_thread);
+    g_object_unref (task);
+    g_object_unref (cancellable);
 }
 
 typedef struct {
@@ -1470,6 +1604,8 @@ handle_method_call (GDBusConnection *connection,
         handle_mark_as_read (parameters, invocation);
     } else if (g_strcmp0 (method_name, "GetMessage") == 0) {
         handle_get_message (parameters, invocation);
+    } else if (g_strcmp0 (method_name, "SearchBody") == 0) {
+        handle_search_body (parameters, invocation);
     } else if (g_strcmp0 (method_name, "ListAttachments") == 0) {
         handle_list_attachments (parameters, invocation);
     } else if (g_strcmp0 (method_name, "SaveAttachment") == 0) {

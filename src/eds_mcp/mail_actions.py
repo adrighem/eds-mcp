@@ -15,13 +15,13 @@ from . import (
     ok_envelope,
 )
 from .mail_bridge import call_bridge_method
-from .mail_cache import (
+from .mail_cache import read_cached_message
+from .mail_db import get_mail_db_path, resolve_folder_name
+from .mail_parser import (
     extract_reply_headers,
     normalize_attachment_paths,
     normalize_recipients,
-    read_cached_message,
 )
-from .mail_db import get_mail_db_path, resolve_folder_name
 
 logger = logging.getLogger(__name__)
 

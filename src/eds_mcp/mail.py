@@ -29,6 +29,8 @@ from . import mail_actions as _actions
 from . import mail_bridge as _bridge
 from . import mail_cache as _cache
 from . import mail_db as _db
+from . import mail_parser as _parser
+from . import mail_scan as _scan
 from . import mail_threads as _threads
 from .env import setup_environment
 
@@ -43,7 +45,8 @@ BRIDGE_READ_FALLBACK_ENV = _bridge.BRIDGE_READ_FALLBACK_ENV
 get_mail_db_path = _db.get_mail_db_path
 resolve_folder_name = _db.resolve_folder_name
 read_cached_message = _cache.read_cached_message
-normalize_recipients = _cache.normalize_recipients
+scan_cached_bodies = _scan.scan_cached_bodies
+normalize_recipients = _parser.normalize_recipients
 
 
 def get_dbus_proxy() -> Gio.DBusProxy:
@@ -178,6 +181,10 @@ async def get_emails_logic(
     return await _run_mail_op(_logic)
 
 
+def _inbox_only(folders: list[str]) -> list[str]:
+    return [folder for folder in folders if folder.casefold() == "inbox"][:1]
+
+
 async def search_emails_logic(
     account_uid: str,
     query: str = "",
@@ -226,11 +233,14 @@ async def search_emails_logic(
                     if r and r[0] and not _db.is_trash_or_junk_folder(str(r[0]))
                 ]
 
-        def _match_body(uid: str, f_name: str, needle_cf: str) -> tuple[bool, bool]:
-            raw = read_cached_message(account_uid, uid, f_name)
-            if raw is None:
-                return False, True
-            return needle_cf in _cache.extract_body_text(raw, strip_quoted=False).casefold(), False
+        server_hits: dict[str, set[str]] = {}
+        server_status = "unavailable"
+        if search_body and q_clean and bridge_read_fallback_enabled():
+            # One network call per folder: without an explicit folder, ask for the Inbox only.
+            for folder in target_folders if folder_name else _inbox_only(target_folders):
+                server_hits[folder], server_status = _bridge.search_body_on_server(
+                    account_uid, folder, q_clean, call_bridge_method
+                )
 
         with _db.open_readonly_db(db_path) as conn:
             ordered, scanned_count, cache_misses = _db.execute_folder_search(
@@ -246,14 +256,15 @@ async def search_emails_logic(
                 max_scanned=max_scanned,
                 limit=limit,
                 offset=offset,
-                body_matcher=_match_body,
+                body_scanner=lambda msgs: scan_cached_bodies(account_uid, msgs, q_clean),
+                server_hits=server_hits,
             )
 
         if dedupe_threads:
             deduped: list[dict[str, Any]] = []
             by_subj: dict[str, dict[str, Any]] = {}
             for item in ordered:
-                base = _cache.normalize_subject(item.get("subject")).casefold()
+                base = _parser.normalize_subject(item.get("subject")).casefold()
                 key = base or f"uid:{item.get('folder')}:{item['uid']}"
                 if key not in by_subj:
                     entry = {**item, "thread_count": 1}
@@ -266,6 +277,8 @@ async def search_emails_logic(
         extra_meta: dict[str, Any] = {}
         if search_body:
             extra_meta.update({"scanned_count": scanned_count, "cache_misses": cache_misses})
+            if q_clean:
+                extra_meta["server_search"] = server_status
         if folder_name and target_folders:
             extra_meta["folder"] = target_folders[0]
         return paginated_envelope(
@@ -282,7 +295,7 @@ async def get_email_body_logic(
     account_uid: str,
     message_uid: str,
     folder_name: str = "Inbox",
-    max_chars: int = _cache.MAX_BODY_LENGTH,
+    max_chars: int = _parser.MAX_BODY_LENGTH,
 ) -> str:
     """Retrieve parsed email headers, body, source, and truncation metadata."""
 
@@ -305,7 +318,9 @@ async def get_email_body_logic(
                 )
             raw_content, source = str(dbus_content), "bridge"
 
-        parsed = _cache.parse_message_envelope(raw_content, max_chars=max_chars, strip_quoted=False)
+        parsed = _parser.parse_message_envelope(
+            raw_content, max_chars=max_chars, strip_quoted=False
+        )
         payload = strip_empty(
             {
                 "uid": message_uid,
@@ -336,7 +351,7 @@ async def list_attachments_logic(
         resolved = resolve_folder_name(account_uid, folder_name, db_path_getter=get_mail_db_path)
         raw_content = read_cached_message(account_uid, message_uid, resolved)
         if raw_content is not None:
-            atts = _cache.list_attachments_from_message(raw_content)
+            atts = _parser.list_attachments_from_message(raw_content)
             return paginated_envelope(
                 atts, total=len(atts), offset=0, extra_meta={"source": "cache", "folder": resolved}
             )
@@ -371,7 +386,7 @@ async def save_attachment_logic(
         resolved = resolve_folder_name(account_uid, folder_name, db_path_getter=get_mail_db_path)
         raw_content = read_cached_message(account_uid, message_uid, resolved)
         if raw_content is not None:
-            dest = _cache.save_attachment_from_message(raw_content, attachment_name)
+            dest = _parser.save_attachment_from_message(raw_content, attachment_name)
             if not dest:
                 raise ResourceNotFoundError(
                     f"Attachment '{safe_name}' not found on message '{message_uid}'."

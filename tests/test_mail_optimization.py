@@ -1,4 +1,4 @@
-from eds_mcp.mail_cache import clean_html, extract_text_from_message
+from eds_mcp.mail_parser import clean_html, extract_text_from_message
 
 
 def test_clean_html():

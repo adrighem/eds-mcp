@@ -20,12 +20,7 @@ from . import (
     paginated_envelope,
 )
 from .mail_bridge import bridge_read_fallback_enabled, call_bridge_method
-from .mail_cache import (
-    extract_email_addresses,
-    normalize_subject,
-    parse_message_envelope,
-    read_cached_message,
-)
+from .mail_cache import read_cached_message
 from .mail_db import (
     format_timestamp,
     get_mail_db_path,
@@ -37,6 +32,7 @@ from .mail_db import (
     resolve_folder_name,
     resolve_message_table,
 )
+from .mail_parser import extract_email_addresses, normalize_subject, parse_message_envelope
 
 logger = logging.getLogger(__name__)
 

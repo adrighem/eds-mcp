@@ -49,7 +49,7 @@ python -m pytest evolution-mcp-automation-bridge/tests
 
 - `__init__.py`: shared `EdsMcpError` hierarchy and compact JSON envelope serializers.
 - `server.py`: MCP resources, annotated tools, and prompts.
-- `mail.py`, `mail_db.py`, `mail_cache.py`, `mail_threads.py`, `mail_actions.py`, `mail_bridge.py`: modular mail subsystem (read-only SQLite, raw/SHA-256 Camel cache, cross-folder thread assembly, quote stripping, and D-Bus mutations).
+- `mail.py`, `mail_db.py`, `mail_cache.py`, `mail_parser.py`, `mail_quotes.py`, `mail_scan.py`, `mail_threads.py`, `mail_actions.py`, `mail_bridge.py`: modular mail subsystem (read-only SQLite, raw/SHA-256 Camel cache lookup, MIME parsing, helper-process body scan, cross-folder thread assembly, quote stripping, and D-Bus mutations).
 - `calendar.py`, `calendar_events.py`, `calendar_freebusy.py`: calendar, task, memo, structured `VEVENT`, and EWS free/busy subsystem.
 - `contacts.py` and `documents.py`: bounded address book search and local document text extraction.
 - `summary.py`: GI-free daily summary orchestration.
