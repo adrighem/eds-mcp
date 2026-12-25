@@ -1,3 +1,4 @@
+import ctypes
 import logging
 import os
 import stat
@@ -17,6 +18,17 @@ _REQUIRED_GI_NAMESPACES: tuple[tuple[str, str], ...] = (
     ("GLib", "2.0"),
     ("Gio", "2.0"),
 )
+
+
+def release_free_memory() -> None:
+    """Return free heap pages to the OS.
+
+    glibc keeps freed memory per thread arena, so parallel searches would otherwise leave this
+    long-lived process enlarged. Does nothing on C libraries without `malloc_trim`.
+    """
+    malloc_trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if malloc_trim is not None:
+        malloc_trim(0)
 
 
 def _ensure_session_bus_environment() -> None:
