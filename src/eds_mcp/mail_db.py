@@ -383,6 +383,18 @@ def fetch_folder_page(
     return emails, max(total, offset + len(emails))
 
 
+def _fetch_summaries(
+    cur: sqlite3.Cursor, source: str, clauses: list[str], params: list[Any], cap: int, folder: str
+) -> list[tuple[int, dict[str, Any]]]:
+    """Return the newest `(received, summary)` pairs matching all SQL clauses."""
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cur.execute(f"{source} {where_sql} ORDER BY dreceived DESC LIMIT ?", (*params, cap))
+    return [
+        (int(row["dreceived"] or 0), row_to_email_summary(row, folder=folder))
+        for row in cur.fetchall()
+    ]
+
+
 def execute_folder_search(
     conn: sqlite3.Connection,
     target_folders: list[str],
@@ -402,19 +414,16 @@ def execute_folder_search(
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Execute Unicode-aware SQLite search across target folders with optional body search.
 
-    `server_hits` maps folders to UIDs the mail server matched; they need no local scan and
-    may lie beyond `max_scanned`. `body_scanner` checks the remaining `(uid, folder)` pairs.
+    Header matches come from every folder. `server_hits` maps folders to UIDs the mail server
+    matched. `body_scanner` checks up to `max_scanned` other messages, as `(uid, folder)`
+    pairs, newest first per folder in `target_folders` order.
     """
     existing_tables = list_existing_tables(conn)
     cur = conn.cursor()
     matches: list[tuple[int, dict[str, Any]]] = []
     to_scan: list[tuple[int, dict[str, Any]]] = []
-    q_cf = q_clean.casefold()
 
     for folder in target_folders:
-        folder_hits = server_hits.get(folder, set())
-        if search_body and q_clean and len(to_scan) >= max_scanned and not folder_hits:
-            continue
         table_name = resolve_message_table(conn, folder, existing_tables=existing_tables)
         if not table_name:
             continue
@@ -443,42 +452,39 @@ def execute_folder_search(
                 clauses.append("(" + " OR ".join(to_parts) + ")")
                 params.extend([to_clean] * len(to_parts))
 
-        text_cols = [
-            c for c in ("subject", "mail_from", "mail_to", "mail_cc", "preview") if c in cols
-        ]
-        if q_clean and not search_body and text_cols:
-            clauses.append("(" + " OR ".join(f"casefold_contains({c}, ?)" for c in text_cols) + ")")
-            params.extend([q_clean] * len(text_cols))
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sel = ", ".join(
             quote_sql_ident(c) if c in cols else f"NULL AS {quote_sql_ident(c)}"
             for c in _SUMMARY_COLUMNS
         )
-        per_folder_cap = (
-            max(1, max_scanned - len(to_scan))
-            if (search_body and q_clean)
-            else max(offset + limit, 200)
+
+        source = f"SELECT {sel} FROM {quote_sql_ident(table_name)}"
+        header_cap = max(offset + limit, 200)
+        text_cols = [
+            c for c in ("subject", "mail_from", "mail_to", "mail_cc", "preview") if c in cols
+        ]
+        if not (q_clean and text_cols):
+            matches.extend(_fetch_summaries(cur, source, clauses, params, header_cap, folder))
+            continue
+
+        header_sql = "(" + " OR ".join(f"casefold_contains({c}, ?)" for c in text_cols) + ")"
+        header_params = [q_clean] * len(text_cols)
+        header_matches = _fetch_summaries(
+            cur, source, [*clauses, header_sql], [*params, *header_params], header_cap, folder
         )
-        base_sql = f"SELECT {sel} FROM {quote_sql_ident(table_name)} {where_sql}"
-        cur.execute(f"{base_sql} ORDER BY dreceived DESC LIMIT ?", (*params, per_folder_cap))
-        rows = cur.fetchall()
-        if older_hits := folder_hits - {str(row["uid"]) for row in rows}:
-            cur.execute(
-                f"{base_sql} {'AND' if clauses else 'WHERE'} uid IN (SELECT value FROM json_each(?))",
-                (*params, json.dumps(sorted(older_hits))),
-            )
-            rows += cur.fetchall()
-        for row in rows:
-            drec = int(row["dreceived"] or 0) if row["dreceived"] is not None else 0
-            summary = row_to_email_summary(row, folder=folder)
-            if q_clean and search_body:
-                header_hit = any(q_cf in str(row[c] or "").casefold() for c in text_cols)
-                if not header_hit and summary["uid"] not in folder_hits:
-                    if len(to_scan) < max_scanned:
-                        to_scan.append((drec, summary))
-                    continue
-            matches.append((drec, summary))
+        matches.extend(header_matches)
+        if not search_body:
+            continue
+
+        # Server hits and the local scan only add messages; neither may drop header matches.
+        folder_hits = server_hits.get(folder, set())
+        if extra_hits := folder_hits - {item["uid"] for _, item in header_matches}:
+            sql = [*clauses, "uid IN (SELECT value FROM json_each(?))"]
+            args = [*params, json.dumps(sorted(extra_hits))]
+            matches.extend(_fetch_summaries(cur, source, sql, args, len(extra_hits), folder))
+        if (budget := max_scanned - len(to_scan)) > 0:
+            sql = [*clauses, f"NOT {header_sql}", "uid NOT IN (SELECT value FROM json_each(?))"]
+            args = [*params, *header_params, json.dumps(sorted(folder_hits))]
+            to_scan.extend(_fetch_summaries(cur, source, sql, args, budget, folder))
 
     scan_results = body_scanner([(item["uid"], item["folder"]) for _, item in to_scan])
     matches.extend(pair for pair, hit in zip(to_scan, scan_results, strict=True) if hit)

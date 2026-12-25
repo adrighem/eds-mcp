@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from eds_mcp import BridgeCallError, BridgeUnavailableError, DatabaseError
+from eds_mcp.env import release_free_memory
 from eds_mcp.mail import (
     BRIDGE_CALL_TIMEOUT_MS,
     BRIDGE_READ_FALLBACK_ENV,
@@ -365,7 +366,7 @@ async def test_search_emails_optional_filters(mocker: Any, fake_mail_db: str) ->
 
 
 async def _search_with_server(
-    mocker: Any, db_path: str, reply: Any, **kwargs: Any
+    mocker: Any, db_path: str, reply: Any, query: str = "needle", **kwargs: Any
 ) -> tuple[dict[str, Any], MagicMock, MagicMock]:
     """Run a body search with a mocked bridge and an all-miss local scan."""
     mocker.patch("eds_mcp.mail.get_mail_db_path", return_value=db_path)
@@ -374,7 +375,7 @@ async def _search_with_server(
     scan = mocker.patch(
         "eds_mcp.mail.scan_cached_bodies", side_effect=lambda acc, msgs, q: [None] * len(msgs)
     )
-    raw = await search_emails_logic("acc1", query="needle", search_body=True, **kwargs)
+    raw = await search_emails_logic("acc1", query=query, search_body=True, **kwargs)
     return json.loads(raw), bridge, scan
 
 
@@ -405,22 +406,51 @@ async def test_body_search_server_hits_beyond_scan_window(mocker: Any, fake_mail
     assert len(scan.call_args[0][1]) == 1
 
 
+def _add_archive_folder(db_path: str) -> None:
+    """Add a copy of the Inbox as 'Archive', listed before the Inbox."""
+    with sqlite3.connect(db_path) as conn:
+        conn.execute('CREATE TABLE "Archive" AS SELECT * FROM "Inbox"')
+        conn.execute("DELETE FROM folders")
+        conn.executemany("INSERT INTO folders VALUES (?, 0, 0)", [("Archive",), ("Inbox",)])
+
+
 @pytest.mark.asyncio
-async def test_body_search_server_hits_after_scan_budget_is_spent(
+async def test_body_search_spends_scan_budget_on_inbox_first(
     mocker: Any, fake_mail_db: str
 ) -> None:
-    with sqlite3.connect(fake_mail_db) as conn:
-        conn.execute('CREATE TABLE "Archive" AS SELECT * FROM "Inbox"')
-        rows = conn.execute("SELECT folder_name FROM folders").fetchall()
-        columns = [r[1] for r in conn.execute("PRAGMA table_info(folders)")]
-        conn.execute("DELETE FROM folders")
-        for name in ("Archive", *(r[0] for r in rows)):
-            values = [name if col == "folder_name" else 0 for col in columns]
-            conn.execute(f"INSERT INTO folders VALUES ({','.join('?' * len(columns))})", values)
+    _add_archive_folder(fake_mail_db)
 
     res, _, scan = await _search_with_server(mocker, fake_mail_db, (True, '["u4"]'), max_scanned=1)
     assert [(item["uid"], item["folder"]) for item in res["items"]] == [("u4", "Inbox")]
-    assert [folder for _, folder in scan.call_args[0][1]] == ["Archive"]
+    assert [folder for _, folder in scan.call_args[0][1]] == ["Inbox"]
+
+
+@pytest.mark.asyncio
+async def test_body_search_keeps_header_matches_beyond_scan_budget(
+    mocker: Any, fake_mail_db: str
+) -> None:
+    _add_archive_folder(fake_mail_db)
+
+    res, _, scan = await _search_with_server(
+        mocker, fake_mail_db, (True, '["u3"]'), query="initial timeline", max_scanned=1
+    )
+    found = [(item["uid"], item["folder"]) for item in res["items"]]
+    assert sorted(found) == [("u3", "Archive"), ("u3", "Inbox")]
+    assert res["meta"]["scanned_count"] == len(scan.call_args[0][1]) == 1
+
+
+@pytest.mark.asyncio
+async def test_search_releases_free_memory(mocker: Any, fake_mail_db: str) -> None:
+    mocker.patch("eds_mcp.mail.get_mail_db_path", return_value=fake_mail_db)
+    release = mocker.patch("eds_mcp.mail.release_free_memory")
+
+    await search_emails_logic("acc1", query="Roadmap")
+    release.assert_called_once_with()
+
+
+def test_release_free_memory_without_malloc_trim(mocker: Any) -> None:
+    mocker.patch("eds_mcp.env.ctypes.CDLL", return_value=object())
+    release_free_memory()
 
 
 @pytest.mark.asyncio

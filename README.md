@@ -138,8 +138,9 @@ See the [bridge guide](evolution-mcp-automation-bridge/README.md) for details.
   force offline-only cache reads.
 - `search_emails` with `search_body` combines two sources. A local scan checks the
   text parts of cached messages, up to `max_scanned` per call, for the exact text.
-  It runs in a short-lived helper process, so its memory is freed afterwards.
-  Attachment contents are not scanned.
+  It starts with the Inbox and runs in a short-lived helper process, so its memory is
+  freed afterwards. Attachment contents are not scanned. Matches in subject, addresses,
+  or preview are always included, from every folder.
 - When the bridge is active, the query also goes to your mail server, which can
   find older and uncached messages. It covers `folder_name`, or only the Inbox when
   that is not set, and matching rules differ per server. `meta.server_search` reports

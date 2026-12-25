@@ -32,7 +32,7 @@ from . import mail_db as _db
 from . import mail_parser as _parser
 from . import mail_scan as _scan
 from . import mail_threads as _threads
-from .env import setup_environment
+from .env import release_free_memory, setup_environment
 
 setup_environment()
 
@@ -232,6 +232,8 @@ async def search_emails_logic(
                     for r in cur.fetchall()
                     if r and r[0] and not _db.is_trash_or_junk_folder(str(r[0]))
                 ]
+                # The body scan spends its budget in this order.
+                target_folders.sort(key=lambda name: name.casefold() != "inbox")
 
         server_hits: dict[str, set[str]] = {}
         server_status = "unavailable"
@@ -288,7 +290,9 @@ async def search_emails_logic(
             extra_meta=extra_meta or None,
         )
 
-    return await _run_mail_op(_logic)
+    result = await _run_mail_op(_logic)
+    await asyncio.to_thread(release_free_memory)
+    return result
 
 
 async def get_email_body_logic(
