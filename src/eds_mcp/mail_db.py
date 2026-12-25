@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import sqlite3
 import urllib.parse
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -396,17 +397,24 @@ def execute_folder_search(
     max_scanned: int,
     limit: int,
     offset: int,
-    body_matcher: Callable[[str, str, str], tuple[bool, bool]],
+    body_scanner: Callable[[Sequence[tuple[str, str]]], list[bool | None]],
+    server_hits: Mapping[str, set[str]],
 ) -> tuple[list[dict[str, Any]], int, int]:
-    """Execute Unicode-aware SQLite search across target folders with optional body scan."""
+    """Execute Unicode-aware SQLite search across target folders with optional body search.
+
+    `server_hits` maps folders to UIDs the mail server matched; they need no local scan and
+    may lie beyond `max_scanned`. `body_scanner` checks the remaining `(uid, folder)` pairs.
+    """
     existing_tables = list_existing_tables(conn)
     cur = conn.cursor()
     matches: list[tuple[int, dict[str, Any]]] = []
-    scanned_count = 0
-    cache_misses = 0
+    to_scan: list[tuple[int, dict[str, Any]]] = []
     q_cf = q_clean.casefold()
 
     for folder in target_folders:
+        folder_hits = server_hits.get(folder, set())
+        if search_body and q_clean and len(to_scan) >= max_scanned and not folder_hits:
+            continue
         table_name = resolve_message_table(conn, folder, existing_tables=existing_tables)
         if not table_name:
             continue
@@ -448,32 +456,31 @@ def execute_folder_search(
             for c in _SUMMARY_COLUMNS
         )
         per_folder_cap = (
-            max(1, max_scanned - scanned_count)
+            max(1, max_scanned - len(to_scan))
             if (search_body and q_clean)
             else max(offset + limit, 200)
         )
-        cur.execute(
-            f"SELECT {sel} FROM {quote_sql_ident(table_name)} {where_sql} "
-            f"ORDER BY dreceived DESC LIMIT ?",
-            (*params, per_folder_cap),
-        )
-        for row in cur.fetchall():
+        base_sql = f"SELECT {sel} FROM {quote_sql_ident(table_name)} {where_sql}"
+        cur.execute(f"{base_sql} ORDER BY dreceived DESC LIMIT ?", (*params, per_folder_cap))
+        rows = cur.fetchall()
+        if older_hits := folder_hits - {str(row["uid"]) for row in rows}:
+            cur.execute(
+                f"{base_sql} {'AND' if clauses else 'WHERE'} uid IN (SELECT value FROM json_each(?))",
+                (*params, json.dumps(sorted(older_hits))),
+            )
+            rows += cur.fetchall()
+        for row in rows:
             drec = int(row["dreceived"] or 0) if row["dreceived"] is not None else 0
             summary = row_to_email_summary(row, folder=folder)
             if q_clean and search_body:
                 header_hit = any(q_cf in str(row[c] or "").casefold() for c in text_cols)
-                if not header_hit:
-                    if scanned_count >= max_scanned:
-                        continue
-                    scanned_count += 1
-                    hit, missed = body_matcher(summary["uid"], folder, q_cf)
-                    if missed:
-                        cache_misses += 1
-                    if not hit:
-                        continue
+                if not header_hit and summary["uid"] not in folder_hits:
+                    if len(to_scan) < max_scanned:
+                        to_scan.append((drec, summary))
+                    continue
             matches.append((drec, summary))
-        if search_body and q_clean and scanned_count >= max_scanned:
-            break
 
+    scan_results = body_scanner([(item["uid"], item["folder"]) for _, item in to_scan])
+    matches.extend(pair for pair, hit in zip(to_scan, scan_results, strict=True) if hit)
     matches.sort(key=lambda pair: pair[0], reverse=True)
-    return [item for _, item in matches], scanned_count, cache_misses
+    return [item for _, item in matches], len(to_scan), scan_results.count(None)

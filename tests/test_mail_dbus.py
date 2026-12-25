@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from eds_mcp import BridgeUnavailableError, DatabaseError
+from eds_mcp import BridgeCallError, BridgeUnavailableError, DatabaseError
 from eds_mcp.mail import (
     BRIDGE_CALL_TIMEOUT_MS,
     BRIDGE_READ_FALLBACK_ENV,
@@ -344,12 +344,11 @@ async def test_search_emails_optional_filters(mocker: Any, fake_mail_db: str) ->
 
     # search_body=True with bounded max_scanned and cache misses
     # u4 has subject "Secret discussion" without needle in headers
-    def fake_cache_reader(acc: str, uid: str, f: str) -> str | None:
-        if uid == "u4":
-            return "From: alice@example.com\n\nDeep confidential secret text."
-        return None  # cache miss for others
+    def fake_scan(acc: str, messages: list[tuple[str, str]], query: str) -> list[bool | None]:
+        return [True if uid == "u4" else None for uid, _ in messages]  # cache miss for others
 
-    mocker.patch("eds_mcp.mail.read_cached_message_text", side_effect=fake_cache_reader)
+    mocker.patch("eds_mcp.mail.scan_cached_bodies", side_effect=fake_scan)
+    mocker.patch("eds_mcp.mail.bridge_read_fallback_enabled", return_value=False)
     body_res = json.loads(
         await search_emails_logic(
             "acc1",
@@ -362,6 +361,94 @@ async def test_search_emails_optional_filters(mocker: Any, fake_mail_db: str) ->
     assert body_res["items"][0]["uid"] == "u4"
     assert body_res["meta"]["scanned_count"] > 0
     assert body_res["meta"]["cache_misses"] > 0
+    assert body_res["meta"]["server_search"] == "unavailable"
+
+
+async def _search_with_server(
+    mocker: Any, db_path: str, reply: Any, **kwargs: Any
+) -> tuple[dict[str, Any], MagicMock, MagicMock]:
+    """Run a body search with a mocked bridge and an all-miss local scan."""
+    mocker.patch("eds_mcp.mail.get_mail_db_path", return_value=db_path)
+    mocker.patch("eds_mcp.mail.bridge_read_fallback_enabled", return_value=True)
+    bridge = mocker.patch("eds_mcp.mail.call_bridge_method", side_effect=[reply])
+    scan = mocker.patch(
+        "eds_mcp.mail.scan_cached_bodies", side_effect=lambda acc, msgs, q: [None] * len(msgs)
+    )
+    raw = await search_emails_logic("acc1", query="needle", search_body=True, **kwargs)
+    return json.loads(raw), bridge, scan
+
+
+@pytest.mark.asyncio
+async def test_body_search_merges_server_hits(mocker: Any, fake_mail_db: str) -> None:
+    res, bridge, scan = await _search_with_server(
+        mocker, fake_mail_db, (True, '["u1","u4","not-indexed"]')
+    )
+
+    assert {item["uid"] for item in res["items"]} == {"u1", "u4"}
+    assert res["meta"]["server_search"] == "ok"
+    bridge.assert_called_once_with("SearchBody", "(sss)", ("acc1", "Inbox", "needle"))
+    scanned = {uid for uid, _ in scan.call_args[0][1]}
+    assert scanned and not scanned & {"u1", "u4"}
+
+
+@pytest.mark.asyncio
+async def test_body_search_server_hits_beyond_scan_window(mocker: Any, fake_mail_db: str) -> None:
+    with sqlite3.connect(fake_mail_db) as conn:
+        oldest = conn.execute(
+            'SELECT uid FROM "Inbox" WHERE COALESCE(deleted, 0) = 0 ORDER BY dreceived LIMIT 1'
+        ).fetchone()[0]
+
+    res, _, scan = await _search_with_server(
+        mocker, fake_mail_db, (True, json.dumps([oldest])), folder_name="Inbox", max_scanned=1
+    )
+    assert [item["uid"] for item in res["items"]] == [oldest]
+    assert len(scan.call_args[0][1]) == 1
+
+
+@pytest.mark.asyncio
+async def test_body_search_server_hits_after_scan_budget_is_spent(
+    mocker: Any, fake_mail_db: str
+) -> None:
+    with sqlite3.connect(fake_mail_db) as conn:
+        conn.execute('CREATE TABLE "Archive" AS SELECT * FROM "Inbox"')
+        rows = conn.execute("SELECT folder_name FROM folders").fetchall()
+        columns = [r[1] for r in conn.execute("PRAGMA table_info(folders)")]
+        conn.execute("DELETE FROM folders")
+        for name in ("Archive", *(r[0] for r in rows)):
+            values = [name if col == "folder_name" else 0 for col in columns]
+            conn.execute(f"INSERT INTO folders VALUES ({','.join('?' * len(columns))})", values)
+
+    res, _, scan = await _search_with_server(mocker, fake_mail_db, (True, '["u4"]'), max_scanned=1)
+    assert [(item["uid"], item["folder"]) for item in res["items"]] == [("u4", "Inbox")]
+    assert [folder for _, folder in scan.call_args[0][1]] == ["Archive"]
+
+
+@pytest.mark.asyncio
+async def test_body_search_server_hits_respect_filters(mocker: Any, fake_mail_db: str) -> None:
+    res, _, _ = await _search_with_server(
+        mocker, fake_mail_db, (True, '["u1","u2","u3","u4"]'), unread_only=True, max_scanned=1
+    )
+    assert {item["uid"] for item in res["items"]} == {"u1", "u4"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "status"),
+    [
+        ((False, "Not supported: no remote search"), "unsupported"),
+        ((False, "Search timed out: cancelled"), "failed"),
+        (BridgeCallError("Unknown method: SearchBody"), "failed"),
+        (BridgeUnavailableError("gone"), "failed"),
+    ],
+)
+async def test_body_search_falls_back_to_local_scan(
+    mocker: Any, fake_mail_db: str, reply: Any, status: str
+) -> None:
+    res, _, scan = await _search_with_server(mocker, fake_mail_db, reply)
+
+    assert res["items"] == []
+    assert res["meta"]["server_search"] == status
+    scan.assert_called_once()
 
 
 def test_call_bridge_method_uses_timeout(mocker: Any) -> None:

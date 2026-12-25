@@ -6,16 +6,16 @@ import hashlib
 import os
 import shutil
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from eds_mcp import ValidationError
+from eds_mcp import EdsClientError, ValidationError
 from eds_mcp.mail_cache import (
     MAX_ATTACHMENT_COUNT,
     clean_html,
     decode_mime_header,
-    extract_body_text,
     extract_email_addresses,
     extract_reply_headers,
     extract_text_from_message,
@@ -27,8 +27,8 @@ from eds_mcp.mail_cache import (
     normalize_subject,
     parse_message_envelope,
     read_cached_message,
-    read_cached_message_text,
     save_attachment_from_message,
+    scan_cached_bodies,
     strip_quoted_text,
 )
 from eds_mcp.mail_db import resolve_folder_name, validate_safe_identifier
@@ -442,18 +442,61 @@ def test_iter_text_part_lines_keeps_text_and_malformed_messages(raw: str) -> Non
     assert "".join(iter_text_part_lines(raw.splitlines(keepends=True))) == raw
 
 
-def test_read_cached_message_text(mock_evo_roots: Path) -> None:
+def _write_cached(mock_evo_roots: Path, uid: str, raw: str) -> None:
     cur_dir = mock_evo_roots / "acc" / "folders" / "Inbox" / "cur" / "00"
-    cur_dir.mkdir(parents=True)
-    raw = (
-        "Content-Type: multipart/mixed; boundary=b\n\n--b\n\nBody\n"
-        "--b\nContent-Type: application/zip\n\nWklQ\n--b--\n"
+    cur_dir.mkdir(parents=True, exist_ok=True)
+    (cur_dir / uid).write_text(raw, encoding="utf-8")
+
+
+def test_scan_cached_bodies_in_helper_process(mock_evo_roots: Path) -> None:
+    _write_cached(
+        mock_evo_roots,
+        "1",
+        "Content-Type: text/plain; charset=utf-8\n"
+        "Content-Transfer-Encoding: quoted-printable\n\nCr=C3=A8me BR=C3=9BL=C3=89E recipe",
     )
-    (cur_dir / "42").write_text(raw, encoding="utf-8")
+    _write_cached(mock_evo_roots, "2", "Subject: brûlée\n\nNothing here")
+    _write_cached(
+        mock_evo_roots,
+        "3",
+        "Content-Type: multipart/mixed; boundary=b\n\n--b\n\nBody\n"
+        "--b\nContent-Type: application/zip\n\nbr=C3=BBl=C3=A9e\n--b--\n",
+    )
+    messages = [("1", "Inbox"), ("missing", "Inbox"), ("2", "Inbox"), ("3", "Inbox")]
 
-    slim = read_cached_message_text("acc", "42", "Inbox")
+    assert scan_cached_bodies("acc", messages, "brûlée") == [True, None, False, False]
 
-    assert slim is not None
-    assert "WklQ" not in slim
-    assert extract_body_text(slim) == extract_body_text(raw) == "Body"
-    assert read_cached_message_text("acc", "missing", "Inbox") is None
+
+def test_scan_cached_bodies_skips_helper_without_cached_files(
+    mock_evo_roots: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _unexpected(*args: object, **kwargs: object) -> None:
+        raise AssertionError("helper must not start")
+
+    monkeypatch.setattr(subprocess, "run", _unexpected)
+    assert scan_cached_bodies("acc", [("missing", "Inbox")], "x") == [None]
+    assert scan_cached_bodies("acc", [], "x") == []
+
+
+@pytest.mark.parametrize(
+    ("error", "retryable"),
+    [
+        (subprocess.TimeoutExpired("helper", 60), True),
+        (subprocess.CalledProcessError(1, "helper"), False),
+    ],
+)
+def test_scan_cached_bodies_reports_helper_failure(
+    mock_evo_roots: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: subprocess.SubprocessError,
+    retryable: bool,
+) -> None:
+    _write_cached(mock_evo_roots, "1", "Subject: a\n\nBody")
+
+    def _fail(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", _fail)
+    with pytest.raises(EdsClientError) as caught:
+        scan_cached_bodies("acc", [("1", "Inbox")], "x")
+    assert caught.value.retryable is retryable

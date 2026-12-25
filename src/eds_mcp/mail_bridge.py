@@ -1,9 +1,10 @@
+import json
 import logging
 import os
 from collections.abc import Callable
 from typing import Any
 
-from . import BridgeCallError, BridgeUnavailableError
+from . import BridgeCallError, BridgeUnavailableError, EdsMcpError
 from .env import setup_environment
 
 setup_environment()
@@ -101,3 +102,24 @@ def call_bridge_method(
             hint="Ensure Evolution is responsive and the latest MCP automation bridge plugin is installed.",
         ) from exc
     return result.unpack()
+
+
+def search_body_on_server(
+    account_uid: str,
+    folder_name: str,
+    query: str,
+    bridge_call: Callable[[str, str, tuple[Any, ...]], Any],
+) -> tuple[set[str], str]:
+    """Search bodies on the mail server; return matching UIDs and a status for metadata.
+
+    Best effort: callers always combine this with the local scan, so failures become a status.
+    """
+    try:
+        success, payload = bridge_call("SearchBody", "(sss)", (account_uid, folder_name, query))
+    except EdsMcpError as exc:
+        logger.warning("Server body search failed: %s", exc.message)
+        return set(), "failed"
+    if success:
+        return set(json.loads(payload)), "ok"
+    logger.info("Server body search returned no result: %s", payload)
+    return set(), "unsupported" if payload.startswith("Not supported") else "failed"

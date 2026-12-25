@@ -136,8 +136,15 @@ See the [bridge guide](evolution-mcp-automation-bridge/README.md) for details.
   uncached mail reads fall back to the bridge automatically and tag responses
   with `"source":"bridge"`. Set `EDS_MCP_ENABLE_EVOLUTION_BRIDGE_READS=0` to
   force offline-only cache reads.
-- `search_emails` with `search_body` scans the text parts of locally cached
-  messages, up to `max_scanned` per call. Attachment contents are not searched.
+- `search_emails` with `search_body` combines two sources. A local scan checks the
+  text parts of cached messages, up to `max_scanned` per call, for the exact text.
+  It runs in a short-lived helper process, so its memory is freed afterwards.
+  Attachment contents are not scanned.
+- When the bridge is active, the query also goes to your mail server, which can
+  find older and uncached messages. It covers `folder_name`, or only the Inbox when
+  that is not set, and matching rules differ per server. `meta.server_search` reports
+  `ok`, `failed`, `unsupported`, or `unavailable`; local results are returned in
+  every case. `EDS_MCP_ENABLE_EVOLUTION_BRIDGE_READS=0` turns server search off.
 - `get_email_body` defaults to 10,000 characters; `get_email_thread` strips
   quoted reply history by default and caps per-message text at 3,000 characters.
 - Outgoing mail, drafts, and composer windows accept at most 10 attachments and

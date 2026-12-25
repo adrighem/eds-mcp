@@ -19,6 +19,7 @@ Install it to let `eds-mcp`:
 - open interactive Evolution composer windows for human review (`OpenComposer`)
 - preserve `In-Reply-To` and `References` reply threading headers
 - move, delete, or mark messages read/unread (with case-insensitive folder fallback)
+- search message bodies on the mail server (`SearchBody`)
 - automatically fetch uncached bodies and attachments when Evolution is running
 
 ## Install
@@ -52,8 +53,8 @@ With Evolution running, return to the repository root and run:
   `ListAttachments`, `SaveAttachment`, `SendMail`, `SendMailWithAttachments`,
   `SaveDraft`, `OpenComposer`, `SearchBody`
 
-`SearchBody(account_uid, folder_name, query)` is experimental and not used by
-`eds-mcp` yet. It asks the mail server to search message bodies and returns
+`SearchBody(account_uid, folder_name, query)` backs `search_emails` with
+`search_body`. It asks the mail server to search message bodies and returns
 `(success, uids_json)`: a JSON array of at most 5,000 message UIDs, or an error
 text when `success` is false. Accounts whose provider has no server-side search
 return `Not supported: ...`. Searches are cancelled after 8 seconds. Matching

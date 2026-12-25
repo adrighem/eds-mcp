@@ -314,7 +314,7 @@ if check_gi_dependencies():
         search_body: bool = False,
         max_scanned: int = 500,
     ) -> str:
-        """Search emails (Unicode case-insensitive) with recipient/date/unread filters and opt-in cached body scan."""
+        """Search emails (Unicode case-insensitive) with recipient/date/unread filters. `search_body` also searches bodies: cached mail plus the mail server (Inbox unless `folder_name` is set)."""
         return await _mail.search_emails_logic(
             account_uid,
             query,

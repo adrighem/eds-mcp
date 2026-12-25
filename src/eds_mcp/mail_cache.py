@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import glob
 import hashlib
+import json
 import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from email import message_from_string
 from email.header import decode_header
 from email.message import Message
@@ -17,7 +20,7 @@ from email.parser import HeaderParser
 from email.utils import getaddresses
 from typing import Any
 
-from . import ValidationError
+from . import EdsClientError, ValidationError
 from .mail_db import get_mail_roots, validate_safe_identifier
 
 logger = logging.getLogger(__name__)
@@ -25,6 +28,7 @@ logger = logging.getLogger(__name__)
 MAX_ATTACHMENT_COUNT = 10
 MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024
 MAX_BODY_LENGTH = 10000
+BODY_SCAN_TIMEOUT_SECONDS = 60
 
 _SUBJECT_PREFIX_RE = re.compile(
     r"^\s*(?:(?:re|fwd|fw|aw|wg|vs|sv|antw|doorst|tr)(?:\[\d+\])?\s*:\s*)+",
@@ -187,25 +191,54 @@ def iter_text_part_lines(lines: Iterable[str]) -> Iterator[str]:
             skipping = not content_type.startswith(("text/", "message/"))
 
 
-def read_cached_message_text(
-    account_uid: str,
-    message_uid: str,
-    folder_name: str = "Inbox",
-) -> str | None:
-    """Read a cached message without attachment payloads.
-
-    Body search reads hundreds of messages per call. Parsing their attachments leaves the
-    process heap permanently enlarged, so those payloads are never loaded here.
-    """
-    message_path = get_cached_message_path(account_uid, message_uid, folder_name)
-    if not message_path:
-        return None
+def _file_body_contains(message_path: str, needle_cf: str) -> bool | None:
+    """Return whether a cached message body contains the needle, or None if unreadable."""
     try:
         with open(message_path, encoding="utf-8", errors="replace") as handle:
-            return "".join(iter_text_part_lines(handle))
+            raw = "".join(iter_text_part_lines(handle))
     except OSError as exc:
         logger.warning("Failed to read cached message at %s: %s", message_path, exc)
         return None
+    return needle_cf in extract_body_text(raw).casefold()
+
+
+def scan_cached_bodies(
+    account_uid: str,
+    messages: Sequence[tuple[str, str]],
+    query: str,
+) -> list[bool | None]:
+    """Search cached bodies of `(message_uid, folder)` pairs; None marks a cache miss.
+
+    Parsing hundreds of messages leaves the heap of a long-lived process enlarged, even
+    after every object is freed. A short-lived helper process returns it all to the OS.
+    """
+    results: list[bool | None] = [None] * len(messages)
+    cached = [
+        (idx, path)
+        for idx, (uid, folder) in enumerate(messages)
+        if (path := get_cached_message_path(account_uid, uid, folder))
+    ]
+    if not cached:
+        return results
+    request = {"needle": query.casefold(), "paths": [path for _, path in cached]}
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-P", "-m", "eds_mcp.mail_cache"],
+            input=json.dumps(request),
+            stdout=subprocess.PIPE,
+            encoding="utf-8",
+            timeout=BODY_SCAN_TIMEOUT_SECONDS,
+            check=True,
+        )
+    except subprocess.SubprocessError as exc:
+        raise EdsClientError(
+            f"Cached body scan failed: {type(exc).__name__}",
+            retryable=isinstance(exc, subprocess.TimeoutExpired),
+            hint="Lower 'max_scanned' or set 'folder_name'.",
+        ) from exc
+    for (idx, _), hit in zip(cached, json.loads(completed.stdout), strict=True):
+        results[idx] = hit
+    return results
 
 
 def decode_mime_header(value: Any) -> str:
@@ -607,3 +640,14 @@ def normalize_recipients(recipients: str | list[str] | None) -> str:
             addrs.extend(a.strip() for a in re.split(r"[,;]+", item) if a.strip())
         return ", ".join(addrs)
     raise ValidationError(f"Invalid recipients type: {type(recipients)}")
+
+
+def _scan_helper_main() -> None:
+    """Entry point of the `scan_cached_bodies` helper process (JSON on stdin and stdout)."""
+    request = json.load(sys.stdin)
+    needle_cf = request["needle"]
+    json.dump([_file_body_contains(path, needle_cf) for path in request["paths"]], sys.stdout)
+
+
+if __name__ == "__main__":
+    _scan_helper_main()

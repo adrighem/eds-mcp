@@ -43,7 +43,7 @@ BRIDGE_READ_FALLBACK_ENV = _bridge.BRIDGE_READ_FALLBACK_ENV
 get_mail_db_path = _db.get_mail_db_path
 resolve_folder_name = _db.resolve_folder_name
 read_cached_message = _cache.read_cached_message
-read_cached_message_text = _cache.read_cached_message_text
+scan_cached_bodies = _cache.scan_cached_bodies
 normalize_recipients = _cache.normalize_recipients
 
 
@@ -179,6 +179,10 @@ async def get_emails_logic(
     return await _run_mail_op(_logic)
 
 
+def _inbox_only(folders: list[str]) -> list[str]:
+    return [folder for folder in folders if folder.casefold() == "inbox"][:1]
+
+
 async def search_emails_logic(
     account_uid: str,
     query: str = "",
@@ -227,11 +231,14 @@ async def search_emails_logic(
                     if r and r[0] and not _db.is_trash_or_junk_folder(str(r[0]))
                 ]
 
-        def _match_body(uid: str, f_name: str, needle_cf: str) -> tuple[bool, bool]:
-            raw = read_cached_message_text(account_uid, uid, f_name)
-            if raw is None:
-                return False, True
-            return needle_cf in _cache.extract_body_text(raw, strip_quoted=False).casefold(), False
+        server_hits: dict[str, set[str]] = {}
+        server_status = "unavailable"
+        if search_body and q_clean and bridge_read_fallback_enabled():
+            # One network call per folder: without an explicit folder, ask for the Inbox only.
+            for folder in target_folders if folder_name else _inbox_only(target_folders):
+                server_hits[folder], server_status = _bridge.search_body_on_server(
+                    account_uid, folder, q_clean, call_bridge_method
+                )
 
         with _db.open_readonly_db(db_path) as conn:
             ordered, scanned_count, cache_misses = _db.execute_folder_search(
@@ -247,7 +254,8 @@ async def search_emails_logic(
                 max_scanned=max_scanned,
                 limit=limit,
                 offset=offset,
-                body_matcher=_match_body,
+                body_scanner=lambda msgs: scan_cached_bodies(account_uid, msgs, q_clean),
+                server_hits=server_hits,
             )
 
         if dedupe_threads:
@@ -267,6 +275,8 @@ async def search_emails_logic(
         extra_meta: dict[str, Any] = {}
         if search_body:
             extra_meta.update({"scanned_count": scanned_count, "cache_misses": cache_misses})
+            if q_clean:
+                extra_meta["server_search"] = server_status
         if folder_name and target_folders:
             extra_meta["folder"] = target_folders[0]
         return paginated_envelope(
