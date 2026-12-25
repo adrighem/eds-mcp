@@ -50,7 +50,14 @@ With Evolution running, return to the repository root and run:
 - Interface: `org.gnome.Evolution.McpAutomationBridge`
 - Methods: `GetVersion`, `MoveMessage`, `DeleteMessage`, `MarkAsRead`, `GetMessage`,
   `ListAttachments`, `SaveAttachment`, `SendMail`, `SendMailWithAttachments`,
-  `SaveDraft`, `OpenComposer`
+  `SaveDraft`, `OpenComposer`, `SearchBody`
+
+`SearchBody(account_uid, folder_name, query)` is experimental and not used by
+`eds-mcp` yet. It asks the mail server to search message bodies and returns
+`(success, uids_json)`: a JSON array of at most 5,000 message UIDs, or an error
+text when `success` is false. Accounts whose provider has no server-side search
+return `Not supported: ...`. Searches are cancelled after 8 seconds. Matching
+rules (substring or whole word) depend on the mail server.
 
 ## Version information
 
